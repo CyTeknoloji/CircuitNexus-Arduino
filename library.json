@@ -1,0 +1,20 @@
+{
+  "name": "CircuitNexus",
+  "version": "1.0.2",
+  "description": "Official CircuitNexus IoT library for ESP32, ESP8266 and Arduino AVR boards. Includes DHT and ESP32-CAM helpers in one package.",
+  "keywords": "iot, wifi, esp32, esp8266, arduino, cloud, circuitnexus, dht, camera",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/CyTeknoloji/CircuitNexus-Arduino.git"
+  },
+  "authors": [
+    {
+      "name": "CircuitNexus Team",
+      "email": "caner.yildirim.88@gmail.com",
+      "maintainer": true
+    }
+  ],
+  "license": "MIT",
+  "frameworks": "arduino",
+  "platforms": ["espressif32", "espressif8266", "atmelavr"]
+}
