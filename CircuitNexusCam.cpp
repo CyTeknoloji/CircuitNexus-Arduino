@@ -1,9 +1,14 @@
 #include "CircuitNexusCam.h"
 
 #if defined(ESP32)
+#include "CircuitNexus.h"
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include "esp_camera.h"
 #include "esp_http_server.h"
+#include "esp_random.h"
+#include "mbedtls/base64.h"
+#include "freertos/semphr.h"
 
 // AI Thinker ESP32-CAM pin map
 #define PWDN_GPIO_NUM     32
@@ -58,6 +63,156 @@ static esp_err_t streamHandler(httpd_req_t* req) {
     if (res != ESP_OK) break;
   }
   return res;
+}
+
+static const unsigned long REMOTE_FRAME_INTERVAL_MS = 125;
+static const unsigned long REMOTE_RETRY_MS = 5000;
+static const unsigned long REMOTE_STOP_COOLDOWN_MS = 15000;
+
+static bool wsReadExact(WiFiClientSecure& c, uint8_t* buf, size_t len) {
+  size_t got = 0;
+  unsigned long start = millis();
+  while (got < len) {
+    if (c.available() > 0) {
+      int n = c.read(buf + got, len - got);
+      if (n > 0) got += n;
+    } else {
+      if (!c.connected() || millis() - start > 3000) return false;
+      vTaskDelay(pdMS_TO_TICKS(2));
+    }
+  }
+  return true;
+}
+
+// Client frames must be masked (RFC 6455 5.3), so the payload is XORed in chunks.
+static bool wsSend(WiFiClientSecure& c, uint8_t opcode, const uint8_t* data, size_t len) {
+  uint8_t header[14];
+  size_t h = 0;
+  header[h++] = 0x80 | opcode;
+  if (len < 126) {
+    header[h++] = 0x80 | (uint8_t)len;
+  } else if (len < 65536) {
+    header[h++] = 0x80 | 126;
+    header[h++] = (len >> 8) & 0xFF;
+    header[h++] = len & 0xFF;
+  } else {
+    header[h++] = 0x80 | 127;
+    for (int i = 7; i >= 0; i--) {
+      header[h++] = i >= 4 ? 0 : (uint8_t)((len >> (8 * i)) & 0xFF);
+    }
+  }
+  uint8_t mask[4];
+  esp_fill_random(mask, sizeof(mask));
+  memcpy(header + h, mask, 4);
+  h += 4;
+  if (c.write(header, h) != h) return false;
+
+  static uint8_t chunk[2048];
+  size_t offset = 0;
+  while (offset < len) {
+    size_t n = len - offset;
+    if (n > sizeof(chunk)) n = sizeof(chunk);
+    for (size_t i = 0; i < n; i++) chunk[i] = data[offset + i] ^ mask[(offset + i) & 3];
+    if (c.write(chunk, n) != n) return false;
+    offset += n;
+  }
+  return true;
+}
+
+/** Returns 0 to keep streaming, 1 when the relay asked to stop, -1 on a broken connection. */
+static int wsPollIncoming(WiFiClientSecure& c) {
+  while (c.available() >= 2) {
+    uint8_t head[2];
+    if (!wsReadExact(c, head, 2)) return -1;
+    uint8_t opcode = head[0] & 0x0F;
+    bool masked = head[1] & 0x80;
+    uint64_t len = head[1] & 0x7F;
+    if (len == 126) {
+      uint8_t ext[2];
+      if (!wsReadExact(c, ext, 2)) return -1;
+      len = ((uint64_t)ext[0] << 8) | ext[1];
+    } else if (len == 127) {
+      uint8_t ext[8];
+      if (!wsReadExact(c, ext, 8)) return -1;
+      len = 0;
+      for (int i = 0; i < 8; i++) len = (len << 8) | ext[i];
+    }
+    uint8_t mask[4] = {0, 0, 0, 0};
+    if (masked && !wsReadExact(c, mask, 4)) return -1;
+
+    uint8_t payload[125];
+    size_t kept = 0;
+    uint64_t remaining = len;
+    while (remaining > 0) {
+      uint8_t tmp[64];
+      size_t n = remaining > sizeof(tmp) ? sizeof(tmp) : (size_t)remaining;
+      if (!wsReadExact(c, tmp, n)) return -1;
+      for (size_t i = 0; i < n; i++) {
+        if (kept < sizeof(payload)) {
+          payload[kept] = tmp[i] ^ mask[kept & 3];
+          kept++;
+        }
+      }
+      remaining -= n;
+    }
+
+    if (opcode == 0x8) return -1;
+    if (opcode == 0x9) {
+      if (!wsSend(c, 0xA, payload, kept)) return -1;
+      continue;
+    }
+    if (opcode == 0x1 && kept == 4 && memcmp(payload, "stop", 4) == 0) return 1;
+  }
+  return 0;
+}
+
+static bool wsConnect(WiFiClientSecure& c, const String& url, const String& deviceId, const String& token) {
+  if (!url.startsWith("wss://")) return false;
+  String rest = url.substring(6);
+  int slash = rest.indexOf('/');
+  String hostPort = slash < 0 ? rest : rest.substring(0, slash);
+  String path = slash < 0 ? String("/") : rest.substring(slash);
+  int colon = hostPort.indexOf(':');
+  String host = colon < 0 ? hostPort : hostPort.substring(0, colon);
+  uint16_t port = colon < 0 ? 443 : (uint16_t)hostPort.substring(colon + 1).toInt();
+  path += path.indexOf('?') < 0 ? "?deviceId=" : "&deviceId=";
+  path += deviceId;
+
+  c.setInsecure();
+  if (!c.connect(host.c_str(), port)) return false;
+
+  uint8_t rawKey[16];
+  esp_fill_random(rawKey, sizeof(rawKey));
+  unsigned char key[32];
+  size_t keyLen = 0;
+  mbedtls_base64_encode(key, sizeof(key) - 1, &keyLen, rawKey, sizeof(rawKey));
+  key[keyLen] = 0;
+
+  String request = "GET " + path + " HTTP/1.1\r\n";
+  request += "Host: " + host + "\r\n";
+  request += "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n";
+  request += "Sec-WebSocket-Key: " + String((const char*)key) + "\r\n";
+  request += "Authorization: Bearer " + token + "\r\n";
+  request += "X-Device-Id: " + deviceId + "\r\n";
+  request += "User-Agent: CircuitNexusCam/1.0\r\n\r\n";
+  c.print(request);
+
+  unsigned long start = millis();
+  while (!c.available()) {
+    if (!c.connected() || millis() - start > 10000) return false;
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+  String status = c.readStringUntil('\n');
+  if (status.indexOf(" 101") < 0) {
+    status.trim();
+    Serial.printf("CircuitNexusCam: relay refused (%s)\n", status.c_str());
+    return false;
+  }
+  while (true) {
+    String line = c.readStringUntil('\n');
+    if (line.length() <= 1) break;
+  }
+  return true;
 }
 
 static esp_err_t captureHandler(httpd_req_t* req) {
@@ -117,9 +272,10 @@ int CircuitNexusCam::initCamera(int xclkHz, bool lowRes) {
     esp_camera_deinit();
     return (int)err;
   }
+  _baseFramesize = usePsram ? FRAMESIZE_VGA : FRAMESIZE_QVGA;
   sensor_t* sensor = esp_camera_sensor_get();
   if (sensor) {
-    sensor->set_framesize(sensor, usePsram ? FRAMESIZE_VGA : FRAMESIZE_QVGA);
+    sensor->set_framesize(sensor, (framesize_t)_baseFramesize);
     sensor->set_brightness(sensor, 0);
     sensor->set_saturation(sensor, 0);
   }
@@ -240,7 +396,115 @@ void CircuitNexusCam::loop() {
     _urlReady = true;
     _urlResendMs = min(_urlResendMs * 2, 600000UL);
   }
-  if (_ready) checkMotion();
+  if (_ready) {
+    checkMotion();
+    updateRemote();
+  }
+}
+
+void CircuitNexusCam::attach(CircuitNexus& cnx) {
+  _cnx = &cnx;
+}
+
+void CircuitNexusCam::updateRemote() {
+  if (!_cnx) return;
+  bool wanted = _cnx->camLiveRequested();
+  if (wanted) {
+    if (!_remoteLock) _remoteLock = xSemaphoreCreateMutex();
+    if (!_remoteLock) return;
+    if (_remoteUrl != _cnx->camRelayUrl() || _remoteDeviceId != _cnx->deviceId() ||
+        _remoteToken != _cnx->authToken()) {
+      xSemaphoreTake((SemaphoreHandle_t)_remoteLock, portMAX_DELAY);
+      _remoteUrl = _cnx->camRelayUrl();
+      _remoteDeviceId = _cnx->deviceId();
+      _remoteToken = _cnx->authToken();
+      xSemaphoreGive((SemaphoreHandle_t)_remoteLock);
+    }
+    if (!_remoteTask) {
+      TaskHandle_t handle = nullptr;
+      // Separate task: cloud polling in loop() blocks ~1 s per TLS request and would stall frames.
+      if (xTaskCreatePinnedToCore(remoteTaskEntry, "cnxCamRelay", 12288, this, 1, &handle, 0) == pdPASS) {
+        _remoteTask = handle;
+      }
+    }
+  }
+  _remoteWanted = wanted;
+}
+
+void CircuitNexusCam::remoteTaskEntry(void* arg) {
+  static_cast<CircuitNexusCam*>(arg)->remoteTaskLoop();
+}
+
+void CircuitNexusCam::remoteTaskLoop() {
+  WiFiClientSecure client;
+  unsigned long lastAttempt = 0;
+  unsigned long lastFrame = 0;
+  unsigned long pausedUntil = 0;
+
+  auto disconnect = [&](const char* reason) {
+    if (client.connected()) wsSend(client, 0x8, nullptr, 0);
+    client.stop();
+    if (_remoteConnected) {
+      _remoteConnected = false;
+      sensor_t* sensor = esp_camera_sensor_get();
+      if (sensor) sensor->set_framesize(sensor, (framesize_t)_baseFramesize);
+      Serial.printf("CircuitNexusCam: remote stream stopped (%s)\n", reason);
+    }
+  };
+
+  for (;;) {
+    bool wanted = _remoteWanted && WiFi.status() == WL_CONNECTED && (long)(millis() - pausedUntil) >= 0;
+    if (!wanted) {
+      if (_remoteConnected) disconnect("idle");
+      vTaskDelay(pdMS_TO_TICKS(250));
+      continue;
+    }
+
+    if (!_remoteConnected) {
+      if (lastAttempt != 0 && millis() - lastAttempt < REMOTE_RETRY_MS) {
+        vTaskDelay(pdMS_TO_TICKS(250));
+        continue;
+      }
+      lastAttempt = millis();
+      xSemaphoreTake((SemaphoreHandle_t)_remoteLock, portMAX_DELAY);
+      String url = _remoteUrl;
+      String deviceId = _remoteDeviceId;
+      String token = _remoteToken;
+      xSemaphoreGive((SemaphoreHandle_t)_remoteLock);
+      if (wsConnect(client, url, deviceId, token)) {
+        _remoteConnected = true;
+        sensor_t* sensor = esp_camera_sensor_get();
+        if (sensor) sensor->set_framesize(sensor, FRAMESIZE_QVGA);
+        Serial.println("CircuitNexusCam: remote stream started");
+      } else {
+        client.stop();
+        Serial.println("CircuitNexusCam: relay connect failed, retrying");
+      }
+      continue;
+    }
+
+    int incoming = wsPollIncoming(client);
+    if (incoming != 0 || !client.connected()) {
+      disconnect(incoming == 1 ? "relay stop" : "connection lost");
+      if (incoming == 1) pausedUntil = millis() + REMOTE_STOP_COOLDOWN_MS;
+      continue;
+    }
+
+    unsigned long now = millis();
+    if (now - lastFrame >= REMOTE_FRAME_INTERVAL_MS) {
+      lastFrame = now;
+      camera_fb_t* fb = esp_camera_fb_get();
+      if (fb) {
+        bool sent = wsSend(client, 0x2, fb->buf, fb->len);
+        esp_camera_fb_return(fb);
+        if (!sent) {
+          disconnect("send failed");
+          continue;
+        }
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
 }
 
 bool CircuitNexusCam::consumeMotionRising() {
@@ -270,6 +534,7 @@ String CircuitNexusCam::streamUrl() const {
 
 bool CircuitNexusCam::begin() { return false; }
 void CircuitNexusCam::loop() {}
+void CircuitNexusCam::attach(CircuitNexus&) {}
 bool CircuitNexusCam::consumeMotionRising() { return false; }
 bool CircuitNexusCam::consumeMotionFalling() { return false; }
 bool CircuitNexusCam::consumeUrlReady() { return false; }

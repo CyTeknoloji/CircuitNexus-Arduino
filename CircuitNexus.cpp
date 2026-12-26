@@ -36,6 +36,7 @@ CircuitNexus::CircuitNexus(const char* authToken, const char* deviceId)
     _btEnabled(false),
     _registered(false),
     _cloudConnected(false),
+    _camLive(false),
     _lastHeartbeat(0),
     _lastPoll(0),
     _lastCommandTs(0),
@@ -549,6 +550,17 @@ bool CircuitNexus::pollCommands() {
   String response;
   String path = "/devicePoll?deviceId=" + _deviceId + "&thingId=" + _deviceId + "&since=" + String((unsigned long)_lastCommandTs);
   if (!httpGet(path, response)) return false;
+
+  _camLive = false;
+  if (response.indexOf("\"camLive\":true") >= 0) {
+    int relayIdx = response.indexOf("\"camRelay\":\"");
+    if (relayIdx >= 0) {
+      int relayStart = relayIdx + 12;
+      int relayEnd = response.indexOf("\"", relayStart);
+      if (relayEnd > relayStart) _camRelay = response.substring(relayStart, relayEnd);
+    }
+    _camLive = _camRelay.startsWith("wss://");
+  }
 
   if (response.indexOf("\"variableKey\"") < 0 && response.indexOf("\"pin\"") < 0) return true;
 

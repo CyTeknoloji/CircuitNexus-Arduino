@@ -55,6 +55,12 @@ public:
 
   bool checkOtaUpdate();
 
+  const String& deviceId() const { return _deviceId; }
+  const String& authToken() const { return _authToken; }
+  /** True while the app is watching this device's camera through the cloud relay. */
+  bool camLiveRequested() const { return _camLive; }
+  const String& camRelayUrl() const { return _camRelay; }
+
 private:
   String _authToken;
   String _deviceId;
@@ -70,6 +76,8 @@ private:
   bool _btEnabled;
   bool _registered;
   bool _cloudConnected;
+  bool _camLive;
+  String _camRelay;
 
   unsigned long _lastHeartbeat;
   unsigned long _lastPoll;

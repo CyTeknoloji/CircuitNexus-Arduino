@@ -15,6 +15,10 @@ streamUrl	KEYWORD2
 consumeMotionRising	KEYWORD2
 consumeMotionFalling	KEYWORD2
 consumeUrlReady	KEYWORD2
+attach	KEYWORD2
+isRemoteStreaming	KEYWORD2
+camLiveRequested	KEYWORD2
+camRelayUrl	KEYWORD2
 IoT	LITERAL1
 ESP32	LITERAL1
 ESP8266	LITERAL1
