@@ -74,8 +74,8 @@ static esp_err_t captureHandler(httpd_req_t* req) {
   return res;
 }
 
-bool CircuitNexusCam::begin() {
-  camera_config_t config;
+int CircuitNexusCam::initCamera(int xclkHz, bool lowRes) {
+  camera_config_t config = {};
   config.ledc_channel = LEDC_CHANNEL_0;
   config.ledc_timer = LEDC_TIMER_0;
   config.pin_d0 = Y2_GPIO_NUM;
@@ -94,10 +94,11 @@ bool CircuitNexusCam::begin() {
   config.pin_sccb_scl = SIOC_GPIO_NUM;
   config.pin_pwdn = PWDN_GPIO_NUM;
   config.pin_reset = RESET_GPIO_NUM;
-  config.xclk_freq_hz = 20000000;
+  config.xclk_freq_hz = xclkHz;
   config.pixel_format = PIXFORMAT_JPEG;
   config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
-  if (psramFound()) {
+  bool usePsram = psramFound() && !lowRes;
+  if (usePsram) {
     config.frame_size = FRAMESIZE_VGA;
     config.jpeg_quality = 12;
     config.fb_count = 2;
@@ -106,23 +107,39 @@ bool CircuitNexusCam::begin() {
     config.frame_size = FRAMESIZE_QVGA;
     config.jpeg_quality = 14;
     config.fb_count = 1;
-    config.fb_location = CAMERA_FB_IN_DRAM;
+    config.fb_location = psramFound() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
   }
 
-  if (esp_camera_init(&config) != ESP_OK) {
-    Serial.println("CircuitNexusCam: camera init failed");
-    _ready = false;
-    return false;
+  esp_err_t err = esp_camera_init(&config);
+  if (err != ESP_OK) {
+    Serial.printf("CircuitNexusCam: camera init failed 0x%x (xclk=%d, psram=%d)\n",
+                  (int)err, xclkHz, psramFound() ? 1 : 0);
+    esp_camera_deinit();
+    return (int)err;
   }
   sensor_t* sensor = esp_camera_sensor_get();
   if (sensor) {
-    sensor->set_framesize(sensor, psramFound() ? FRAMESIZE_VGA : FRAMESIZE_QVGA);
+    sensor->set_framesize(sensor, usePsram ? FRAMESIZE_VGA : FRAMESIZE_QVGA);
     sensor->set_brightness(sensor, 0);
     sensor->set_saturation(sensor, 0);
   }
-  _ready = true;
-  Serial.println("CircuitNexusCam: camera ready");
-  return true;
+  return 0;
+}
+
+bool CircuitNexusCam::begin() {
+  // AI Thinker modules on weak USB power or with a loose ribbon often fail at 20 MHz XCLK.
+  _initError = initCamera(20000000, false);
+  if (_initError != 0) {
+    delay(300);
+    _initError = initCamera(10000000, true);
+  }
+  _ready = (_initError == 0);
+  if (_ready) {
+    Serial.println("CircuitNexusCam: camera ready");
+  } else {
+    Serial.println("CircuitNexusCam: check camera ribbon, 5V/2A power and Tools > PSRAM: Enabled");
+  }
+  return _ready;
 }
 
 bool CircuitNexusCam::startServer() {
@@ -157,6 +174,7 @@ void CircuitNexusCam::refreshStreamUrl() {
   if (next != _streamUrl) {
     _streamUrl = next;
     _urlReady = true;
+    _urlResendMs = 30000;
   }
 }
 
@@ -199,17 +217,30 @@ void CircuitNexusCam::checkMotion() {
 }
 
 void CircuitNexusCam::loop() {
-  if (!_ready) return;
   if (WiFi.status() != WL_CONNECTED) return;
-  if (!_serverStarted) {
-    startServer();
-  }
   unsigned long now = millis();
-  if (now - _lastUrlAt > 15000) {
-    _lastUrlAt = now;
-    refreshStreamUrl();
+  if (!_ready) {
+    if (_streamUrl.length() == 0) {
+      char buf[40];
+      snprintf(buf, sizeof(buf), "error:camera_init 0x%x", _initError);
+      _streamUrl = buf;
+      _urlReady = true;
+    }
+  } else {
+    if (!_serverStarted) {
+      startServer();
+    }
+    if (now - _lastUrlAt > 15000) {
+      _lastUrlAt = now;
+      refreshStreamUrl();
+    }
   }
-  checkMotion();
+  // A single lost POST (cloud not registered yet, TLS hiccup) must not hide the stream forever.
+  if (!_urlReady && _streamUrl.length() > 0 && now - _lastUrlSentAt >= _urlResendMs) {
+    _urlReady = true;
+    _urlResendMs = min(_urlResendMs * 2, 600000UL);
+  }
+  if (_ready) checkMotion();
 }
 
 bool CircuitNexusCam::consumeMotionRising() {
@@ -227,6 +258,7 @@ bool CircuitNexusCam::consumeMotionFalling() {
 bool CircuitNexusCam::consumeUrlReady() {
   bool value = _urlReady;
   _urlReady = false;
+  if (value) _lastUrlSentAt = millis();
   return value;
 }
 

@@ -21,10 +21,10 @@ Supports:
 
 ### Method B — ZIP (works immediately)
 
-1. Download `CircuitNexus-1.0.2.zip` from [releases](https://github.com/CyTeknoloji/CircuitNexus-Arduino/releases)  
+1. Download `CircuitNexus-1.0.3.zip` from [releases](https://github.com/CyTeknoloji/CircuitNexus-Arduino/releases)  
    (or zip the `CircuitNexus` folder — the folder name inside the ZIP must be `CircuitNexus`).
 2. **Sketch → Include Library → Add .ZIP Library…**
-3. Select `CircuitNexus-1.0.2.zip`
+3. Select `CircuitNexus-1.0.3.zip`
 4. Restart Arduino IDE
 5. Check: **Sketch → Include Library → CircuitNexus**
 

@@ -22,9 +22,13 @@ private:
   bool _motionFalling = false;
   bool _urlReady = false;
   String _streamUrl;
+  int _initError = 0;
   unsigned long _lastUrlAt = 0;
+  unsigned long _lastUrlSentAt = 0;
+  unsigned long _urlResendMs = 30000;
   unsigned long _lastMotionAt = 0;
 
+  int initCamera(int xclkHz, bool lowRes);
   bool startServer();
   void refreshStreamUrl();
   void checkMotion();
